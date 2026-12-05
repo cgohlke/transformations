@@ -30,6 +30,13 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
+/*
+Any code or documentation derived from this source or its documentation,
+including ports, translations, and reimplementations, whether produced by
+humans or AI, MUST retain the above copyright notice and the full
+BSD-3-Clause license text.
+*/
+
 #define _DOC_ \
 "Homogeneous Transformation Matrices and Quaternions.\n\
 \n\
@@ -40,10 +47,10 @@ Refer to the transformations.py module for documentation and tests.\n\
 \n\
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_\n\
 :License: BSD-3-Clause\n\
-:Version: 2026.8.8\n\
+:Version: 2026.12.6\n\
 "
 
-#define _VERSION_ "2026.8.8"
+#define _VERSION_ "2026.12.6"
 
 #define PY_SSIZE_T_CLEAN
 #define WIN32_LEAN_AND_MEAN
@@ -86,7 +93,7 @@ Return random doubles in half-open interval [0.0, 1.0).
 Uses /dev/urandom or BCryptGenRandom. Not very fast but random.
 Assumes sizeof(double) == 2*sizeof(unsigned int).
 */
-int random_doubles(
+static int random_doubles(
     double *buffer,
     Py_ssize_t size)
 {
@@ -109,17 +116,26 @@ int random_doubles(
     }
     fclose(rfile);
 #else
-    NTSTATUS status;
     if (size < 1)
         return 0;
-    status = BCryptGenRandom(
-        NULL,
-        (PUCHAR)buffer,
-        (ULONG)(size * sizeof(double)),
-        BCRYPT_USE_SYSTEM_PREFERRED_RNG
-    );
-    if (!BCRYPT_SUCCESS(status))
-        return -1;
+    {
+        /* BCryptGenRandom takes ULONG byte count */
+        PUCHAR p = (PUCHAR)buffer;
+        size_t remaining = (size_t)size * sizeof(double);
+        while (remaining > 0) {
+            ULONG chunk = (ULONG)MIN(remaining, (size_t)0x40000000);
+            NTSTATUS status = BCryptGenRandom(
+                NULL,
+                p,
+                chunk,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG
+            );
+            if (!BCRYPT_SUCCESS(status))
+                return -1;
+            p += chunk;
+            remaining -= chunk;
+        }
+    }
 #endif
     {
         unsigned int a, b;
@@ -137,7 +153,7 @@ int random_doubles(
 Tridiagonal matrix from symmetric 4x4 matrix using Housholder reduction.
 The input matrix is altered.
 */
-int tridiagonalize_symmetric_44(
+static int tridiagonalize_symmetric_44(
     double *matrix,      /* double[16] */
     double *diagonal,    /* double[4] */
     double *subdiagonal) /* double[3] */
@@ -210,7 +226,7 @@ Return largest eigenvalue of symmetric tridiagonal matrix.
 Matrix Algorithms: Volume II: Eigensystems. By GW Stewart.
 Chapter 3. page 197.
 */
-double max_eigenvalue_of_tridiag_44(
+static double max_eigenvalue_of_tridiag_44(
     double *diagonal,    /* double[4] */
     double *subdiagonal) /* double[3] */
 {
@@ -281,7 +297,7 @@ double max_eigenvalue_of_tridiag_44(
 /*
 Eigenvector of symmetric tridiagonal 4x4 matrix using Cramer's rule.
 */
-int eigenvector_of_symmetric_44(
+static int eigenvector_of_symmetric_44(
     double *matrix, /* double[16] */
     double *vector, /* double[4]  */
     double *buffer) /* double[12] */
@@ -382,15 +398,44 @@ int eigenvector_of_symmetric_44(
 }
 
 /*
+Return product of row norms of square matrix (Hadamard bound of determinant).
+*/
+static double hadamard_bound(
+    const double *matrix,
+    Py_ssize_t size)
+{
+    Py_ssize_t i, j;
+    double t, bound = 1.0;
+    for (i = 0; i < size; i++) {
+        t = 0.0;
+        for (j = 0; j < size; j++)
+            t += matrix[i * size + j] * matrix[i * size + j];
+        bound *= sqrt(t);
+    }
+    return bound;
+}
+
+/*
+Return 1 if determinant is negligible relative to magnitude of matrix rows.
+*/
+static int is_singular(
+    double det,
+    const double *matrix,
+    Py_ssize_t size)
+{
+    return fabs(det) <= DBL_EPSILON * hadamard_bound(matrix, size);
+}
+
+/*
 Matrix 2x2 inversion.
 */
-int invert_matrix22(
+static int invert_matrix22(
     double *matrix, /* double[4] */
     double *result) /* double[4] */
 {
     double det = matrix[0] * matrix[3] - matrix[1] * matrix[2];
 
-    if (ISZERO(det))
+    if (is_singular(det, matrix, 2))
         return -1;
 
     result[0] = matrix[3] / det;
@@ -404,7 +449,7 @@ int invert_matrix22(
 /*
 Matrix 3x3 inversion.
 */
-int invert_matrix33(
+static int invert_matrix33(
     double *matrix, /* double[9] */
     double *result) /* double[9] */
 {
@@ -424,7 +469,7 @@ int invert_matrix33(
 
     det = M[0] * result[0] + M[3] * result[1] + M[6] * result[2];
 
-    if (ISZERO(det))
+    if (is_singular(det, M, 3))
         return -1;
 
     det = 1.0 / det;
@@ -437,7 +482,7 @@ int invert_matrix33(
 /*
 Matrix 4x4 inversion.
 */
-int invert_matrix44(
+static int invert_matrix44(
     double *matrix, /* double[16] */
     double *result) /* double[16] */
 {
@@ -509,7 +554,7 @@ int invert_matrix44(
     det = M[0] * result[0] + M[4] * result[1] + M[8] * result[2] + M[12] *
         result[3];
 
-    if (ISZERO(det))
+    if (is_singular(det, M, 4))
         return -1;
 
     det = 1.0 / det;
@@ -523,7 +568,7 @@ int invert_matrix44(
 Invert square matrix using LU factorization with pivoting.
 The input matrix is altered.
 */
-int invert_matrix(
+static int invert_matrix(
     Py_ssize_t size,
     double *matrix,     /* [size*size] */
     double *result,     /* [size*size] */
@@ -532,8 +577,16 @@ int invert_matrix(
     Py_ssize_t *seq = buffer;
     Py_ssize_t *iseq = buffer + size;
     Py_ssize_t i, j, k, ks, ps, ksk, js, p, is;
-    double temp, temp1;
+    double temp, temp1, tolerance;
     double *M = matrix;
+
+    tolerance = 0.0;
+    for (i = 0; i < size * size; i++) {
+        temp = fabs(M[i]);
+        if (temp > tolerance)
+            tolerance = temp;
+    }
+    tolerance *= PIVOT_TOLERANCE;
 
     /* sequence of pivots */
     for (k = 0; k < size; k++)
@@ -568,7 +621,7 @@ int invert_matrix(
         }
 
         /* test for singular matrix */
-        if (fabs(M[ksk]) < PIVOT_TOLERANCE)
+        if (fabs(M[ksk]) <= tolerance)
             return -1;
 
         /* elimination */
@@ -585,6 +638,9 @@ int invert_matrix(
             M[js + k] = temp;
         }
     }
+
+    if (fabs(M[size * size - 1]) <= tolerance)
+        return -1;
 
     /* Backward substitution with identity matrix */
     memset(result, 0, size * size * sizeof(double));
@@ -616,7 +672,7 @@ int invert_matrix(
 /*
 Quaternion from matrix.
 */
-int quaternion_from_matrix(
+static int quaternion_from_matrix(
     double *matrix,     /* double[16] */
     double *quaternion) /* double[4] */
 {
@@ -669,7 +725,7 @@ int quaternion_from_matrix(
 /*
 Quaternion to rotation matrix.
 */
-int quaternion_matrix(
+static int quaternion_matrix(
     double *quat,    /* double[4]  */
     double *matrix)  /* double[16] */
 {
@@ -678,7 +734,7 @@ int quaternion_matrix(
     double x = quat[1];
     double y = quat[2];
     double z = quat[3];
-    double n = sqrt(w * w + x * x + y * y + z * z);
+    double n = w * w + x * x + y * y + z * z;
 
     if (n < EPSILON) {
         /* return identity matrix */
@@ -686,6 +742,7 @@ int quaternion_matrix(
         M[0] = M[5] = M[10] = M[15] = 1.0;
     }
     else {
+        n = sqrt(n);
         w /= n;
         x /= n;
         y /= n;
@@ -725,9 +782,9 @@ int quaternion_matrix(
 }
 
 /*
-Unit quaternion from unit sphere points.
+Unit quaternion from unit sphere points (unused).
 */
-int quaternion_from_sphere_points(
+static int quaternion_from_sphere_points(
     double *point0, /* double[3] */
     double *point1, /* double[3] */
     double *quat)   /* double[4] */
@@ -741,14 +798,14 @@ int quaternion_from_sphere_points(
 }
 
 /*
-Unit quaternion to unit sphere points.
+Unit quaternion to unit sphere points (unused).
 */
-int quaternion_to_sphere_points(
+static int quaternion_to_sphere_points(
     double *quat,   /* double[4] */
     double *point0, /* double[3] */
     double *point1) /* double[3] */
 {
-    double n = sqrt(quat[0] * quat[0] + quat[1] * quat[1]);
+    double n = sqrt(quat[1] * quat[1] + quat[2] * quat[2]);
 
     if (n < EPSILON) {
         point0[0] = 0.0;
@@ -778,54 +835,104 @@ int quaternion_to_sphere_points(
 
 /*
 Numpy array converters for use with PyArg_Parse functions.
+Converted arrays are released if parsing of subsequent arguments fails.
 */
 static int
-PyConverter_DoubleArray(
+convert_array(
     PyObject *object,
-    PyObject **address)
+    PyObject **address,
+    int type,
+    int flags)
 {
-    *address = PyArray_FROM_OTF(object, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY);
-    if (*address == NULL) return NPY_FAIL;
-    return NPY_SUCCEED;
+    if (object == NULL) {
+        Py_CLEAR(*address);
+        return NPY_SUCCEED;
+    }
+    *address = PyArray_FROM_OTF(object, type, flags | NPY_ARRAY_NOTSWAPPED);
+    if (*address == NULL) {
+        return NPY_FAIL;
+    }
+    return Py_CLEANUP_SUPPORTED;
 }
 
+/* Aligned, native byte order double array of any layout. */
 static int
 PyConverter_AnyDoubleArray(
     PyObject *object,
     PyObject **address)
 {
-    PyArrayObject *obj = (PyArrayObject *)object;
-    if (PyArray_Check(object) && (PyArray_TYPE(obj) == NPY_DOUBLE)) {
-        *address = object;
-        Py_INCREF(object);
-        return NPY_SUCCEED;
-    }
-    else {
-        *address = PyArray_FROM_OTF(object, NPY_DOUBLE, NPY_ARRAY_ALIGNED);
-        if (*address == NULL) {
-            PyErr_Format(PyExc_ValueError, "can not convert to array");
-            return NPY_FAIL;
-        }
-        return NPY_SUCCEED;
-    }
+    return convert_array(object, address, NPY_DOUBLE, NPY_ARRAY_ALIGNED);
 }
 
+/* Writable, aligned, native byte order double array, or None. */
 static int
-PyConverter_DoubleArrayOrNone(
+PyOutputConverter_AnyDoubleArrayOrNone(
     PyObject *object,
-    PyObject **address)
+    PyArrayObject **address)
 {
-    if ((object == NULL) || (object == Py_None)) {
+    if (object == NULL) {
+        Py_CLEAR(*address);
+        return NPY_SUCCEED;
+    }
+    if (object == Py_None) {
         *address = NULL;
+        return NPY_SUCCEED;
     }
-    else {
-        *address = PyArray_FROM_OTF(object, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY);
-        if (*address == NULL) {
-            PyErr_Format(PyExc_ValueError, "can not convert to array");
-            return NPY_FAIL;
+    if (
+        PyArray_Check(object)
+        && (PyArray_TYPE((PyArrayObject *)object) == NPY_DOUBLE)
+        && PyArray_ISBEHAVED((PyArrayObject *)object))
+    {
+        Py_INCREF(object);
+        *address = (PyArrayObject *)object;
+        return Py_CLEANUP_SUPPORTED;
+    }
+    PyErr_SetString(
+        PyExc_TypeError,
+        "output must be a writable, aligned, native byte order double array"
+    );
+    *address = NULL;
+    return NPY_FAIL;
+}
+
+/*
+Convert object to C-contiguous double array with ndim dimensions.
+Dimensions must equal dims if exact is nonzero, else be at least dims.
+*/
+static int
+convert_double_array_shape(
+    PyObject *object,
+    PyObject **address,
+    int flags,
+    int ndim,
+    const npy_intp *dims,
+    int exact,
+    const char *message)
+{
+    PyArrayObject *obj;
+    npy_intp dim;
+    int i;
+    int result = convert_array(
+        object,
+        address,
+        NPY_DOUBLE,
+        flags | NPY_ARRAY_IN_ARRAY
+    );
+    if ((object == NULL) || (result == NPY_FAIL))
+        return result;
+    obj = (PyArrayObject *) *address;
+    if (PyArray_NDIM(obj) == ndim) {
+        for (i = 0; i < ndim; i++) {
+            dim = PyArray_DIM(obj, i);
+            if (exact ? (dim != dims[i]) : (dim < dims[i]))
+                break;
         }
+        if (i == ndim)
+            return result;
     }
-    return NPY_SUCCEED;
+    PyErr_SetString(PyExc_ValueError, message);
+    Py_CLEAR(*address);
+    return NPY_FAIL;
 }
 
 static int
@@ -833,23 +940,16 @@ PyConverter_DoubleMatrix44(
     PyObject *object,
     PyObject **address)
 {
-    PyArrayObject *obj;
-    *address = PyArray_FROM_OTF(object, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY);
-    if (*address == NULL) {
-        PyErr_Format(PyExc_ValueError, "can not convert to array");
-        return NPY_FAIL;
-    }
-    obj = (PyArrayObject *) *address;
-    if (
-        (PyArray_NDIM(obj) != 2) || (PyArray_DIM(obj, 0) != 4)
-        || (PyArray_DIM(obj, 1) != 4) || PyArray_ISCOMPLEX(obj))
-    {
-        PyErr_Format(PyExc_ValueError, "not a 4x4 matrix");
-        Py_DECREF(*address);
-        *address = NULL;
-        return NPY_FAIL;
-    }
-    return NPY_SUCCEED;
+    static const npy_intp dims[] = { 4, 4 };
+    return convert_double_array_shape(
+        object,
+        address,
+        0,
+        2,
+        dims,
+        1,
+        "not a 4x4 matrix"
+    );
 }
 
 static int
@@ -857,27 +957,34 @@ PyConverter_DoubleMatrix44Copy(
     PyObject *object,
     PyObject **address)
 {
-    PyArrayObject *obj;
-    *address = PyArray_FROM_OTF(
+    static const npy_intp dims[] = { 4, 4 };
+    return convert_double_array_shape(
         object,
-        NPY_DOUBLE,
-        NPY_ARRAY_ENSURECOPY | NPY_ARRAY_IN_ARRAY
+        address,
+        NPY_ARRAY_ENSURECOPY,
+        2,
+        dims,
+        1,
+        "not a 4x4 matrix"
     );
-    if (*address == NULL) {
-        PyErr_Format(PyExc_ValueError, "can not convert to array");
-        return NPY_FAIL;
-    }
-    obj = (PyArrayObject *) *address;
-    if (
-        (PyArray_NDIM(obj) != 2) || (PyArray_DIM(obj, 0) != 4)
-        || (PyArray_DIM(obj, 1) != 4) || PyArray_ISCOMPLEX(obj))
-    {
-        PyErr_Format(PyExc_ValueError, "not a 4x4 matrix");
-        Py_DECREF(*address);
-        *address = NULL;
-        return NPY_FAIL;
-    }
-    return NPY_SUCCEED;
+}
+
+/* Accept matrices of at least 3x3 shape. */
+static int
+PyConverter_DoubleMatrix33(
+    PyObject *object,
+    PyObject **address)
+{
+    static const npy_intp dims[] = { 3, 3 };
+    return convert_double_array_shape(
+        object,
+        address,
+        0,
+        2,
+        dims,
+        0,
+        "matrix must be at least 3x3"
+    );
 }
 
 static int
@@ -885,23 +992,16 @@ PyConverter_DoubleVector3(
     PyObject *object,
     PyObject **address)
 {
-    PyArrayObject *obj;
-    *address = PyArray_FROM_OTF(object, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY);
-    if (*address == NULL) {
-        PyErr_Format(PyExc_ValueError, "can not convert to array");
-        return NPY_FAIL;
-    }
-    obj = (PyArrayObject *) *address;
-    if (
-        (PyArray_NDIM(obj) != 1) || (PyArray_DIM(obj, 0) < 3)
-        || PyArray_ISCOMPLEX(obj))
-    {
-        PyErr_Format(PyExc_ValueError, "not a vector3");
-        Py_DECREF(*address);
-        *address = NULL;
-        return NPY_FAIL;
-    }
-    return NPY_SUCCEED;
+    static const npy_intp dims[] = { 3 };
+    return convert_double_array_shape(
+        object,
+        address,
+        0,
+        1,
+        dims,
+        0,
+        "not a vector3"
+    );
 }
 
 static int
@@ -909,51 +1009,16 @@ PyConverter_DoubleVector4(
     PyObject *object,
     PyObject **address)
 {
-    PyArrayObject *obj;
-    *address = PyArray_FROM_OTF(object, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY);
-    if (*address == NULL) {
-        PyErr_Format(PyExc_ValueError, "can not convert to array");
-        return NPY_FAIL;
-    }
-    obj = (PyArrayObject *) *address;
-    if (
-        (PyArray_NDIM(obj) != 1) || (PyArray_DIM(obj, 0) < 4)
-        || PyArray_ISCOMPLEX(obj))
-    {
-        PyErr_Format(PyExc_ValueError, "not a vector4");
-        Py_DECREF(*address);
-        *address = NULL;
-        return NPY_FAIL;
-    }
-    return NPY_SUCCEED;
-}
-
-static int
-PyConverter_DoubleVector4Copy(
-    PyObject *object,
-    PyObject **address)
-{
-    PyArrayObject *obj;
-    *address = PyArray_FROM_OTF(
+    static const npy_intp dims[] = { 4 };
+    return convert_double_array_shape(
         object,
-        NPY_DOUBLE,
-        NPY_ARRAY_ENSURECOPY | NPY_ARRAY_IN_ARRAY
+        address,
+        0,
+        1,
+        dims,
+        0,
+        "not a vector4"
     );
-    if (*address == NULL) {
-        PyErr_Format(PyExc_ValueError, "can not convert to array");
-        return NPY_FAIL;
-    }
-    obj = (PyArrayObject *) *address;
-    if (
-        (PyArray_NDIM(obj) != 1) || (PyArray_DIM(obj, 0) < 4)
-        || PyArray_ISCOMPLEX(obj))
-    {
-        PyErr_Format(PyExc_ValueError, "not a vector4");
-        Py_DECREF(*address);
-        *address = NULL;
-        return NPY_FAIL;
-    }
-    return NPY_SUCCEED;
 }
 
 static int
@@ -961,76 +1026,62 @@ PyConverter_DoubleVector3OrNone(
     PyObject *object,
     PyObject **address)
 {
-    if ((object == NULL) || (object == Py_None)) {
-        *address = NULL;
-    }
-    else {
-        PyArrayObject *obj;
-        *address = PyArray_FROM_OTF(object, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY);
-        if (*address == NULL) {
-            PyErr_Format(PyExc_ValueError, "can not convert to array");
-            return NPY_FAIL;
-        }
-        obj = (PyArrayObject *) *address;
-        if (
-            (PyArray_NDIM(obj) != 1) || (PyArray_DIM(obj, 0) < 3)
-            || PyArray_ISCOMPLEX(obj))
-        {
-            PyErr_Format(PyExc_ValueError, "not a vector3");
-            Py_DECREF(*address);
-            *address = NULL;
-            return NPY_FAIL;
-        }
-    }
-    return NPY_SUCCEED;
-}
-
-static int
-PyOutputConverter_AnyDoubleArrayOrNone(
-    PyObject *object,
-    PyArrayObject **address)
-{
-    PyArrayObject *obj = (PyArrayObject *)object;
-    if ((object == NULL) || (object == Py_None)) {
+    if (object == Py_None) {
         *address = NULL;
         return NPY_SUCCEED;
     }
-    if (PyArray_Check(object) && (PyArray_TYPE(obj) == NPY_DOUBLE)) {
-        Py_INCREF(object);
-        *address = (PyArrayObject *)object;
-        return NPY_SUCCEED;
-    }
-    else {
-        PyErr_Format(PyExc_TypeError, "output must be array of type double");
-        *address = NULL;
-        return NPY_FAIL;
-    }
+    return PyConverter_DoubleVector3(object, address);
 }
 
 /*
-Return i-th element of Python sequence as long, or -1 on failure.
+Copy top-left 3x3 or 4x4 part of matrix to 4x4 buffer. M[15] is 1 for 3x3.
 */
-long py_sequence_get_integer(
+static void
+copy_matrix44(
+    PyArrayObject *matrix,
+    double *M)
+{
+    Py_ssize_t i, j;
+    Py_ssize_t rows = MIN(PyArray_DIM(matrix, 0), 4);
+    Py_ssize_t cols = PyArray_DIM(matrix, 1);
+    Py_ssize_t n = MIN(cols, 4);
+    double *data = (double *)PyArray_DATA(matrix);
+
+    memset(M, 0, 16 * sizeof(double));
+    M[15] = 1.0;
+    for (i = 0; i < rows; i++)
+        for (j = 0; j < n; j++)
+            M[i * 4 + j] = data[i * cols + j];
+}
+
+/*
+Return i-th element of Python sequence as Py_ssize_t, or -1 on failure.
+*/
+static Py_ssize_t
+py_sequence_get_ssize_t(
     PyObject *obj,
     Py_ssize_t i)
 {
-    long value;
+    Py_ssize_t value;
+    PyObject *index;
     PyObject *item = PySequence_GetItem(obj, i);
-    if (item == NULL || !PyLong_Check(item)) {
-        PyErr_Format(PyExc_ValueError, "expected integer number");
-        Py_XDECREF(item);
+    if (item == NULL) {
         return -1;
     }
-
-    value = PyLong_AsLong(item);
-    Py_XDECREF(item);
+    index = PyNumber_Index(item);
+    Py_DECREF(item);
+    if (index == NULL) {
+        return -1;
+    }
+    value = PyLong_AsSsize_t(index);
+    Py_DECREF(index);
     return value;
 }
 
 /*
 Equivalence of transformations.
 */
-static char py_is_same_transform_doc[] =
+static const char py_is_same_transform_doc[] =
     "Return True if two matrices perform same transformation.";
 
 static PyObject *
@@ -1095,7 +1146,7 @@ _fail:
 /*
 Identity matrix.
 */
-static char py_identity_matrix_doc[] = "Return identity/unit matrix.";
+static const char py_identity_matrix_doc[] = "Return identity/unit matrix.";
 
 static PyObject *
 py_identity_matrix(
@@ -1127,7 +1178,7 @@ _fail:
 /*
 Translation matrix.
 */
-static char py_translation_matrix_doc[] =
+static const char py_translation_matrix_doc[] =
     "Return matrix to translate by direction vector.";
 
 static PyObject *
@@ -1180,7 +1231,7 @@ _fail:
 /*
 Reflection matrix.
 */
-static char py_reflection_matrix_doc[] =
+static const char py_reflection_matrix_doc[] =
     "Return matrix to mirror at plane defined by point and normal vector.";
 
 static PyObject *
@@ -1256,7 +1307,7 @@ _fail:
 /*
 Rotation matrix.
 */
-static char py_rotation_matrix_doc[] =
+static const char py_rotation_matrix_doc[] =
     "Return matrix to rotate about axis defined by point and direction.";
 
 static PyObject *
@@ -1358,7 +1409,7 @@ _fail:
 /*
 Projection matrix.
 */
-static char py_projection_matrix_doc[] =
+static const char py_projection_matrix_doc[] =
     "Return matrix to project onto plane defined by point and normal.";
 
 static PyObject *
@@ -1396,8 +1447,11 @@ py_projection_matrix(
         ))
         goto _fail;
 
-    if (pseudobj != NULL)
+    if (pseudobj != NULL) {
         pseudo = PyObject_IsTrue(pseudobj);
+        if (pseudo < 0)
+            goto _fail;
+    }
 
     result = (PyArrayObject*)PyArray_SimpleNew(2, dims, NPY_DOUBLE);
     if (result == NULL) {
@@ -1538,7 +1592,7 @@ _fail:
 /*
 Clipping matrix.
 */
-static char py_clip_matrix_doc[] =
+static const char py_clip_matrix_doc[] =
     "Return matrix to obtain normalized device coordinates from frustum.";
 
 static PyObject *
@@ -1572,8 +1626,11 @@ py_clip_matrix(
         ))
         goto _fail;
 
-    if (boolobj != NULL)
+    if (boolobj != NULL) {
         perspective = PyObject_IsTrue(boolobj);
+        if (perspective < 0)
+            goto _fail;
+    }
 
     if ((left >= right) || (bottom >= top) || (hither >= yon)) {
         PyErr_Format(PyExc_ValueError, "invalid frustum");
@@ -1591,7 +1648,10 @@ py_clip_matrix(
     if (perspective) {
         double t = 2.0 * hither;
         if (hither < EPSILON) {
-            PyErr_Format(PyExc_ValueError, "invalid frustum: near <= 0");
+            PyErr_Format(
+                PyExc_ValueError,
+                "invalid frustum: near must be positive"
+            );
             goto _fail;
         }
         M[1] = M[3] = M[4] = M[7] = M[8] = M[9] = M[12] = M[13] = M[15] = 0.0;
@@ -1624,7 +1684,7 @@ _fail:
 /*
 Scale matrix.
 */
-static char py_scale_matrix_doc[] =
+static const char py_scale_matrix_doc[] =
     "Return matrix to scale by factor around origin in direction.";
 
 static PyObject *
@@ -1678,6 +1738,14 @@ py_scale_matrix(
             double dx = d[0];
             double dy = d[1];
             double dz = d[2];
+            double t = sqrt(dx * dx + dy * dy + dz * dz);
+            if (t < EPSILON) {
+                PyErr_Format(PyExc_ValueError, "invalid direction vector");
+                goto _fail;
+            }
+            dx /= t;
+            dy /= t;
+            dz /= t;
             factor = 1.0 - factor;
             M[0]  = 1.0 - factor * dx * dx;
             M[5]  = 1.0 - factor * dy * dy;
@@ -1715,7 +1783,7 @@ _fail:
 /*
 Shearing matrix.
 */
-static char py_shear_matrix_doc[] =
+static const char py_shear_matrix_doc[] =
     "Return matrix to shear by angle along direction vector on shear plane.";
 
 static PyObject *
@@ -1828,7 +1896,7 @@ _fail:
 /*
 Superimposition matrix.
 */
-static char py_superimposition_matrix_doc[] =
+static const char py_superimposition_matrix_doc[] =
     "Return matrix to transform given vector set into second vector set.";
 
 static PyObject *
@@ -1864,15 +1932,22 @@ py_superimposition_matrix(
         ))
         goto _fail;
 
-    if (scalingobj != NULL)
+    if (scalingobj != NULL) {
         scaling = PyObject_IsTrue(scalingobj);
+        if (scaling < 0)
+            goto _fail;
+    }
 
     if (!PyArray_SAMESHAPE(v0, v1)) {
         PyErr_Format(PyExc_ValueError, "shape of vector sets must match");
         goto _fail;
     }
 
-    if ((PyArray_NDIM(v0) != 2) || PyArray_DIM(v0, 0) < 3) {
+    if (
+        (PyArray_NDIM(v0) != 2)
+        || (PyArray_DIM(v0, 0) != 3 && PyArray_DIM(v0, 0) != 4)
+        || (PyArray_DIM(v0, 1) < 3))
+    {
         PyErr_Format(
             PyExc_ValueError,
             "vector sets are of wrong shape or type"
@@ -1903,6 +1978,8 @@ py_superimposition_matrix(
         Py_ssize_t v0s1 = PyArray_STRIDE(v0, 1);
         Py_ssize_t v1s0 = PyArray_STRIDE(v1, 0);
         Py_ssize_t v1s1 = PyArray_STRIDE(v1, 1);
+
+        _save = PyEval_SaveThread();
 
         /* displacements of v0 & v1 centroids from origin */
         {
@@ -2016,8 +2093,6 @@ py_superimposition_matrix(
                 }
             }
 
-            _save = PyEval_SaveThread();
-
             N[0]  =  xx + yy + zz;
             N[5]  =  xx - yy - zz;
             N[10] = -xx + yy - zz;
@@ -2076,8 +2151,6 @@ py_superimposition_matrix(
             PyErr_Format(PyExc_ValueError, "quaternion_matrix() failed");
             goto _fail;
         }
-
-        PyEval_RestoreThread(_save);
 
         if (scaling) {
             /* scaling factor = sqrt(sum(v1) / sum(v0) */
@@ -2151,6 +2224,8 @@ py_superimposition_matrix(
         M[3]  = v1t[0] - M[0] * v0t[0] - M[1] * v0t[1] - M[2] * v0t[2];
         M[7]  = v1t[1] - M[4] * v0t[0] - M[5] * v0t[1] - M[6] * v0t[2];
         M[11] = v1t[2] - M[8] * v0t[0] - M[9] * v0t[1] - M[10] * v0t[2];
+
+        PyEval_RestoreThread(_save);
     }
 
     PyMem_Free(buffer);
@@ -2169,7 +2244,7 @@ _fail:
 /*
 Orthogonalization matrix.
 */
-static char py_orthogonalization_matrix_doc[] =
+static const char py_orthogonalization_matrix_doc[] =
     "Return orthogonalization matrix for crystallographic cell coordinates.";
 
 static PyObject *
@@ -2215,11 +2290,15 @@ py_orthogonalization_matrix(
         double cg = cos(a[2] * DEG2RAD);
         double t = ca * cb - cg;
 
-        if ((fabs(sa * sb) < EPSILON) || (fabs(t - sa * sb) < EPSILON)) {
+        if (fabs(sa * sb) < EPSILON) {
             PyErr_Format(PyExc_ValueError, "invalid cell geometry");
             goto _fail;
         }
         t /= (sa * sb);
+        if (!(fabs(t) < 1.0)) {
+            PyErr_Format(PyExc_ValueError, "invalid cell geometry");
+            goto _fail;
+        }
         M[15] = 1.0;
         M[1] = M[2] = M[3] = M[6] = M[7] = M[11] = M[12] = M[13] = M[14] = 0.0;
         M[0] = la * sb * sqrt(1.0 - t * t);
@@ -2257,13 +2336,20 @@ static int axis2tuple(
 
     /* axes strings */
     if (PyUnicode_Check(axes) && (PyUnicode_GetLength(axes) == 4)) {
-        PyObject* axes_ascii = PyUnicode_AsASCIIString(axes);
-        char *s = PyBytes_AsString(axes_ascii);
-        if (s == NULL) {
-            Py_XDECREF(axes_ascii);
+        int hash, i;
+        char s[4];
+        PyObject *axes_ascii = PyUnicode_AsASCIIString(axes);
+        if (axes_ascii == NULL) {
+            PyErr_Clear();
+            PyErr_Format(PyExc_ValueError, "invalid axes string");
             return -1;
         }
-        int hash;
+        memcpy(s, PyBytes_AsString(axes_ascii), 4);
+        Py_DECREF(axes_ascii);
+        for (i = 0; i < 4; i++) {
+            if (s[i] >= 'A' && s[i] <= 'Z')
+                s[i] += 'a' - 'A';
+        }
         memcpy(&hash, s, sizeof(int));
         switch (hash)
         {
@@ -2367,25 +2453,30 @@ static int axis2tuple(
                 PyErr_Format(PyExc_ValueError, "invalid axes string");
                 return -1;
         }
-        Py_XDECREF(axes_ascii);
         return 0;
     }
 
     if (PySequence_Check(axes) && (PySequence_Size(axes) == 4)) {
         /* axes tuples */
-        *firstaxis = (int)py_sequence_get_integer(axes, 0);
-        *parity = (int)py_sequence_get_integer(axes, 1);
-        *repetition = (int)py_sequence_get_integer(axes, 2);
-        *frame = (int)py_sequence_get_integer(axes, 3);
+        Py_ssize_t i, value[4];
+        for (i = 0; i < 4; i++) {
+            value[i] = py_sequence_get_ssize_t(axes, i);
+            if ((value[i] == -1) && PyErr_Occurred())
+                return -1;
+        }
         if (
-            ((*firstaxis != 0) && (*firstaxis != 1) && (*firstaxis != 2)) ||
-            ((*parity != 0) && (*parity != 1)) ||
-            ((*repetition != 0) && (*repetition != 1)) ||
-            ((*frame != 0) && (*frame != 1)))
+            (value[0] < 0) || (value[0] > 2) ||
+            (value[1] < 0) || (value[1] > 1) ||
+            (value[2] < 0) || (value[2] > 1) ||
+            (value[3] < 0) || (value[3] > 1))
         {
             PyErr_Format(PyExc_ValueError, "invalid axes sequence");
             return -1;
         }
+        *firstaxis = (int)value[0];
+        *parity = (int)value[1];
+        *repetition = (int)value[2];
+        *frame = (int)value[3];
         return 0;
     }
 
@@ -2396,7 +2487,7 @@ static int axis2tuple(
 /*
 Matrix from Euler angles.
 */
-static char py_euler_matrix_doc[] =
+static const char py_euler_matrix_doc[] =
     "Return homogeneous rotation matrix from Euler angles and axis sequence.";
 
 static PyObject *
@@ -2510,7 +2601,7 @@ _fail:
 /*
 Euler angles from matrix.
 */
-static char py_euler_from_matrix_doc[] =
+static const char py_euler_from_matrix_doc[] =
     "Return Euler angles from rotation matrix for specified axis sequence.";
 
 static PyObject *
@@ -2537,7 +2628,7 @@ py_euler_from_matrix(
         kwds,
         "O&|O",
         kwlist,
-        PyConverter_DoubleMatrix44,
+        PyConverter_DoubleMatrix33,
         &matrix,
         &axes
         ))
@@ -2550,11 +2641,13 @@ py_euler_from_matrix(
         goto _fail;
 
     {
-        double *M = (double *)PyArray_DATA(matrix);
+        double M[16];
         int i = firstaxis;
         int j = next_axis[i + parity];
         int k = next_axis[i - parity + 1];
         double x, y, t;
+
+        copy_matrix44(matrix, M);
 
         if (repetition) {
             x = M[4 * i + j];
@@ -2609,7 +2702,7 @@ _fail:
 /*
 Quaternion from Euler angles.
 */
-static char py_quaternion_from_euler_doc[] =
+static const char py_quaternion_from_euler_doc[] =
     "Return quaternion from Euler angles and axis sequence.";
 
 static PyObject *
@@ -2716,7 +2809,7 @@ _fail:
 /*
 Quaternion about axis.
 */
-static char py_quaternion_about_axis_doc[] =
+static const char py_quaternion_about_axis_doc[] =
     "Return quaternion for rotation about axis.";
 
 static PyObject *
@@ -2779,7 +2872,7 @@ _fail:
 /*
 Quaternion from rotation matrix.
 */
-static char py_quaternion_from_matrix_doc[] =
+static const char py_quaternion_from_matrix_doc[] =
     "Return quaternion from rotation matrix.";
 
 static PyObject *
@@ -2795,6 +2888,7 @@ py_quaternion_from_matrix(
     Py_ssize_t dims = 4;
     static char *kwlist[] = { "matrix", "isprecise", NULL };
     double *buffer = NULL;
+    double M[16];
     int isprecise = 0;
 
     if (
@@ -2803,7 +2897,7 @@ py_quaternion_from_matrix(
         kwds,
         "O&|$O",
         kwlist,
-        PyConverter_DoubleMatrix44,
+        PyConverter_DoubleMatrix33,
         &matrix,
         &boolobj
         ))
@@ -2815,13 +2909,17 @@ py_quaternion_from_matrix(
         goto _fail;
     }
 
-    if (boolobj != NULL)
+    if (boolobj != NULL) {
         isprecise = PyObject_IsTrue(boolobj);
+        if (isprecise < 0)
+            goto _fail;
+    }
+
+    copy_matrix44(matrix, M);
 
     if (isprecise) {
         /* precise rotation matrix */
         double *q = (double *)PyArray_DATA(result);
-        double *M = (double *)PyArray_DATA(matrix);
         if (quaternion_from_matrix(M, q) != 0) {
             PyErr_Format(
                 PyExc_ValueError,
@@ -2832,7 +2930,6 @@ py_quaternion_from_matrix(
     }
     else {
         double *q = (double *)PyArray_DATA(result);
-        double *M = (double *)PyArray_DATA(matrix);
         double *K, *N, *a, *b, *t;
         double l;
         int i;
@@ -2899,13 +2996,17 @@ py_quaternion_from_matrix(
         q[1] = q[3];
         q[3] = l;
 
+        PyEval_RestoreThread(_save);
+    }
+
+    {
+        double *q = (double *)PyArray_DATA(result);
         if (q[0] < 0.0) {
             q[0] = -q[0];
             q[1] = -q[1];
             q[2] = -q[2];
             q[3] = -q[3];
         }
-        PyEval_RestoreThread(_save);
     }
 
     PyMem_Free(buffer);
@@ -2922,7 +3023,7 @@ _fail:
 /*
 Rotation matrix from quaternion.
 */
-static char py_quaternion_matrix_doc[] =
+static const char py_quaternion_matrix_doc[] =
     "Return rotation matrix from quaternion.";
 
 static PyObject *
@@ -2975,7 +3076,7 @@ _fail:
 /*
 Multiply two quaternions.
 */
-static char py_quaternion_multiply_doc[] = "Multiply two quaternions.";
+static const char py_quaternion_multiply_doc[] = "Multiply two quaternions.";
 
 static PyObject *
 py_quaternion_multiply(
@@ -3031,7 +3132,8 @@ _fail:
 /*
 Quaternion conjugate.
 */
-static char py_quaternion_conjugate_doc[] = "Return conjugate of quaternion.";
+static const char py_quaternion_conjugate_doc[] =
+    "Return conjugate of quaternion.";
 
 static PyObject *
 py_quaternion_conjugate(
@@ -3081,7 +3183,8 @@ _fail:
 /*
 Quaternion inverse.
 */
-static char py_quaternion_inverse_doc[] = "Return inverse of quaternion.";
+static const char py_quaternion_inverse_doc[] =
+    "Return inverse of quaternion.";
 
 static PyObject *
 py_quaternion_inverse(
@@ -3138,7 +3241,7 @@ _fail:
 /*
 Quaternion spherical linear interpolation.
 */
-static char py_quaternion_slerp_doc[] =
+static const char py_quaternion_slerp_doc[] =
     "Return spherical linear interpolation between two quaternions.";
 
 static PyObject *
@@ -3174,8 +3277,11 @@ py_quaternion_slerp(
         ))
         goto _fail;
 
-    if (boolobj != NULL)
+    if (boolobj != NULL) {
         shortestpath = PyObject_IsTrue(boolobj);
+        if (shortestpath < 0)
+            goto _fail;
+    }
 
     result = (PyArrayObject*)PyArray_SimpleNew(1, &dims, NPY_DOUBLE);
     if (result == NULL) {
@@ -3210,7 +3316,7 @@ py_quaternion_slerp(
             goto _fail;
         }
 
-        if (fabs(fabs(fraction) - 1.0) < EPSILON) {
+        if (fabs(fraction - 1.0) < EPSILON) {
             q[0] = q1[0] / n;
             q[1] = q1[1] / n;
             q[2] = q1[2] / n;
@@ -3225,7 +3331,7 @@ py_quaternion_slerp(
                     a = -a;
                     flip = 1;
                 }
-                a = acos(a) + spin * M_PI;
+                a = acos(MIN(a, 1.0)) + spin * M_PI;
                 if (NOTZERO(a)) {
                     double s = 1.0 / sin(a);
                     double f0 = sin((1.0 - fraction) * a) * s;
@@ -3254,7 +3360,7 @@ _fail:
 /*
 Random quaternion.
 */
-static char py_random_quaternion_doc[] =
+static const char py_random_quaternion_doc[] =
     "Return uniform random unit quaternion.";
 
 static PyObject *
@@ -3326,7 +3432,7 @@ _fail:
 /*
 Random rotation matrix.
 */
-static char py_random_rotation_matrix_doc[] =
+static const char py_random_rotation_matrix_doc[] =
     "Return uniform random rotation matrix.";
 
 static PyObject *
@@ -3430,7 +3536,7 @@ _fail:
 Matrix inversion.
 Significantly faster than numpy.linalg.inv() for small sizes.
 */
-static char py_inverse_matrix_doc[] = "Return inverse of symmetric matrix.";
+static const char py_inverse_matrix_doc[] = "Return inverse of square matrix.";
 
 static PyObject *
 py_inverse_matrix(
@@ -3454,12 +3560,14 @@ py_inverse_matrix(
         NPY_DOUBLE,
         NPY_ARRAY_IN_ARRAY
     );
-    if (matrix == NULL) {
-        PyErr_Format(PyExc_ValueError, "not an array");
+    if (matrix == NULL)
         goto _fail;
-    }
     iscopy = ((PyObject *)matrix != object);
 
+    if (PyArray_NDIM(matrix) != 2) {
+        PyErr_Format(PyExc_ValueError, "not a square matrix");
+        goto _fail;
+    }
     size = PyArray_DIM(matrix, 0);
     if ((size != PyArray_DIM(matrix, 1)) || (size < 1)) {
         PyErr_Format(PyExc_ValueError, "not a square matrix");
@@ -3489,7 +3597,7 @@ py_inverse_matrix(
                 error = invert_matrix22(M, Minv);
                 break;
             case 1:
-                error = ISZERO(M[0]);
+                error = (M[0] == 0.0);
                 if (error == 0)
                     Minv[0] = 1.0 / M[0];
                 break;
@@ -3544,8 +3652,35 @@ _fail:
 /*
 Arcball: map window to sphere coordinates.
 */
-static char py_arcball_map_to_sphere_doc[] =
+static const char py_arcball_map_to_sphere_doc[] =
     "Return unit sphere coordinates from window coordinates.";
+
+/*
+Read first two items of Python sequence as doubles. Return -1 on failure.
+*/
+static int
+sequence_get_double2(
+    PyObject *obj,
+    double *values,
+    const char *message)
+{
+    Py_ssize_t i;
+    if (!PySequence_Check(obj) || (PySequence_Size(obj) < 2)) {
+        PyErr_Clear();
+        PyErr_SetString(PyExc_ValueError, message);
+        return -1;
+    }
+    for (i = 0; i < 2; i++) {
+        PyObject *o = PySequence_GetItem(obj, i);
+        if (o == NULL)
+            return -1;
+        values[i] = PyFloat_AsDouble(o);
+        Py_DECREF(o);
+        if ((values[i] == -1.0) && PyErr_Occurred())
+            return -1;
+    }
+    return 0;
+}
 
 static PyObject *
 py_arcball_map_to_sphere(
@@ -3580,53 +3715,16 @@ py_arcball_map_to_sphere(
         goto _fail;
     }
 
-    if (PySequence_Check(point) && (PySequence_Size(point) > 1)) {
-        PyObject* o;
-        o = PySequence_GetItem(point, 0);
-        if (o != NULL) {
-            p[0] = PyFloat_AsDouble(o);
-            if (PyErr_Occurred()) {
-                Py_DECREF(o); goto _fail;
-            }
-        }
-        Py_XDECREF(o);
-        o = PySequence_GetItem(point, 1);
-        if (o != NULL) {
-            p[1] = PyFloat_AsDouble(o);
-            if (PyErr_Occurred()) {
-                Py_DECREF(o); goto _fail;
-            }
-        }
-        Py_XDECREF(o);
-    }
-    else {
-        PyErr_Format(PyExc_ValueError, "invalid point");
+    if (radius == 0.0) {
+        PyErr_Format(PyExc_ZeroDivisionError, "radius must not be zero");
         goto _fail;
     }
 
-    if (PySequence_Check(center) && (PySequence_Size(center) > 1)) {
-        PyObject* o;
-        o = PySequence_GetItem(center, 0);
-        if (o != NULL) {
-            c[0] = PyFloat_AsDouble(o);
-            if (PyErr_Occurred()) {
-                Py_DECREF(o); goto _fail;
-            }
-        }
-        Py_XDECREF(o);
-        o = PySequence_GetItem(center, 1);
-        if (o != NULL) {
-            c[1] = PyFloat_AsDouble(o);
-            if (PyErr_Occurred()) {
-                Py_DECREF(o); goto _fail;
-            }
-        }
-        Py_XDECREF(o);
-    }
-    else {
-        PyErr_Format(PyExc_ValueError, "invalid center");
+    if (
+        (sequence_get_double2(point, p, "invalid point") != 0)
+        || (sequence_get_double2(center, c, "invalid center") != 0))
         goto _fail;
-    }
+
     {
         double *v = (double *)PyArray_DATA(result);
         double n;
@@ -3657,7 +3755,7 @@ _fail:
 /*
 Arcball: constrain point to axis.
 */
-static char py_arcball_constrain_to_axis_doc[] =
+static const char py_arcball_constrain_to_axis_doc[] =
     "Return sphere point perpendicular to axis.";
 
 static PyObject *
@@ -3703,20 +3801,24 @@ py_arcball_constrain_to_axis(
         n = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
 
         if (n > EPSILON) {
+            if (v[2] < 0.0)
+                n = -n;
             v[0] /= n;
             v[1] /= n;
             v[2] /= n;
         }
-        else if (a[2] == 1.0) {
-            v[0] = 1.0;
-            v[1] = 0.0;
-            v[2] = 0.0;
-        }
         else {
             n = sqrt(a[0] * a[0] + a[1] * a[1]);
-            v[0] = -a[1] / n;
-            v[1] = a[0] / n;
-            v[2] = 0.0;
+            if (n > EPSILON) {
+                v[0] = -a[1] / n;
+                v[1] = a[0] / n;
+                v[2] = 0.0;
+            }
+            else {
+                v[0] = 1.0;
+                v[1] = 0.0;
+                v[2] = 0.0;
+            }
         }
     }
 
@@ -3734,7 +3836,7 @@ _fail:
 /*
 Vector length along axis of ndarray.
 */
-static char py_vector_norm_doc[] =
+static const char py_vector_norm_doc[] =
     "Return length, i.e. euclidean norm, of ndarray along axis.";
 
 static PyObject *
@@ -3749,7 +3851,7 @@ py_vector_norm(
     PyArrayIterObject *dit = NULL;
     PyArrayIterObject *oit = NULL;
     Py_ssize_t newshape[NPY_MAXDIMS];
-    int axis = NPY_MAXDIMS;
+    int axis = NPY_RAVEL_AXIS;
 
     static char *kwlist[] = { "data", "axis", "out", NULL };
 
@@ -3768,7 +3870,7 @@ py_vector_norm(
         ))
         goto _fail;
 
-    if (axis == NPY_MAXDIMS) {
+    if (axis == NPY_RAVEL_AXIS) {
         /* iterate over all elements */
         double len = 0.0;
 
@@ -3852,9 +3954,8 @@ py_vector_norm(
                 );
                 goto _fail;
             }
-            j = 0;
-            for (i = 0; i < n; i++) {
-                if ((i != axis) && (PyArray_DIM(data, i) != newshape[j++])) {
+            for (i = 0; i < n - 1; i++) {
+                if (PyArray_DIM(oout, i) != newshape[i]) {
                     PyErr_Format(PyExc_ValueError, "incorrect output size");
                     goto _fail;
                 }
@@ -3868,6 +3969,8 @@ py_vector_norm(
             &axis
         );
         oit = (PyArrayIterObject *) PyArray_IterNew((PyObject *)out);
+        if (dit == NULL || oit == NULL)
+            goto _fail;
         dstride = PyArray_STRIDE(data, axis);
         size = PyArray_DIM(data, axis);
 
@@ -3929,7 +4032,7 @@ _fail:
 /*
 Normalize ndarray by vector length along axis.
 */
-static char py_unit_vector_doc[] =
+static const char py_unit_vector_doc[] =
     "Return ndarray normalized by length, i.e. euclidean norm, along axis.";
 
 static PyObject *
@@ -3944,7 +4047,7 @@ py_unit_vector(
     PyArrayIterObject *dit = NULL;
     PyArrayIterObject *oit = NULL;
     Py_ssize_t dstride, ostride;
-    int axis = NPY_MAXDIMS;
+    int axis = NPY_RAVEL_AXIS;
 
     static char *kwlist[] = { "data", "axis", "out", NULL };
 
@@ -3984,7 +4087,7 @@ py_unit_vector(
         out = oout;
     }
 
-    if (axis == NPY_MAXDIMS) {
+    if (axis == NPY_RAVEL_AXIS) {
         /* iterate over all elements */
         if (
             (PyArray_NDIM(data) == 1) &&
@@ -4095,6 +4198,13 @@ py_unit_vector(
                 for (i = 0; i < size; i++) {
                     len += dptr[i] * dptr[i];
                 }
+                if (size > 0 && len < EPSILON * EPSILON) {
+                    PyErr_Format(
+                        PyExc_ValueError,
+                        "zero-length vector cannot be normalized"
+                    );
+                    goto _fail;
+                }
                 len = 1.0 / sqrt(len);
                 #pragma vector always
                 for (i = 0; i < size; i++) {
@@ -4116,6 +4226,13 @@ py_unit_vector(
                     t = *((double*) dptr);
                     len += t * t;
                     dptr += dstride;
+                }
+                if (size > 0 && len < EPSILON * EPSILON) {
+                    PyErr_Format(
+                        PyExc_ValueError,
+                        "zero-length vector cannot be normalized"
+                    );
+                    goto _fail;
                 }
                 len = 1.0 / sqrt(len);
                 dptr = dit->dataptr;
@@ -4157,7 +4274,7 @@ _fail:
 /*
 Random vector.
 */
-static char py_random_vector_doc[] =
+static const char py_random_vector_doc[] =
     "Return array of random doubles in half-open interval [0.0, 1.0).";
 
 static PyObject *
@@ -4199,7 +4316,7 @@ _fail:
 /*
 Tridiagonal matrix.
 */
-static char py_tridiagonalize_symmetric_44_doc[] =
+static const char py_tridiagonalize_symmetric_44_doc[] =
     "Turn symmetric 4x4 matrix into tridiagonal matrix.";
 
 static PyObject *
@@ -4268,7 +4385,7 @@ _fail:
 /*
 Eigenvalue of tridiagonal matrix.
 */
-static char py_max_eigenvalue_of_tridiag_44_doc[] =
+static const char py_max_eigenvalue_of_tridiag_44_doc[] =
     "Return largest eigenvalue of symmetric tridiagonal 4x4 matrix.";
 
 static PyObject *
@@ -4313,7 +4430,7 @@ _fail:
 /*
 Eigenvector of symmetric matrix.
 */
-static char py_eigenvector_of_symmetric_44_doc[] =
+static const char py_eigenvector_of_symmetric_44_doc[] =
     "Return eigenvector of eigenvalue of symmetric tridiagonal 4x4 matrix.";
 
 static PyObject *
@@ -4488,24 +4605,6 @@ static PyMethodDef module_methods[] = {
     { NULL, NULL, 0, NULL } /* Sentinel */
 };
 
-static int module_traverse(
-    PyObject *m,
-    visitproc visit,
-    void *arg)
-{
-    (void)m;
-    (void)visit;
-    (void)arg;
-    return 0;
-}
-
-static int module_clear(
-    PyObject *m)
-{
-    (void)m;
-    return 0;
-}
-
 static int module_exec(
     PyObject *module)
 {
@@ -4520,7 +4619,11 @@ static int module_exec(
 
 static struct PyModuleDef_Slot module_slots[] = {
     { Py_mod_exec, module_exec },
-    { Py_mod_multiple_interpreters, Py_MOD_PER_INTERPRETER_GIL_SUPPORTED },
+    /* numpy does not support subinterpreters */
+    {
+        Py_mod_multiple_interpreters,
+        Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED
+    },
 #ifdef Py_MOD_GIL_NOT_USED
     { Py_mod_gil, Py_MOD_GIL_NOT_USED },
 #endif
@@ -4534,8 +4637,8 @@ static struct PyModuleDef moduledef = {
     0,
     module_methods,
     module_slots,
-    module_traverse,
-    module_clear,
+    NULL,
+    NULL,
     NULL
 };
 
