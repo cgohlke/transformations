@@ -1,5 +1,26 @@
+..
+  This file is updated by setup.py. Do not edit.
+
 Revisions
----------
+=========
+
+2026.12.6
+
+- Allow disabling the C extension via environment variable.
+- Fix crashes in C extension (non-ASCII axes, mismatched output arrays).
+- Fix C functions reading byte-swapped arrays or writing read-only arrays.
+- Fix C and Python implementations returning different results.
+- Accept 3x3 matrices and numpy integer axes in C functions.
+- Use scale-invariant singularity test in C inverse_matrix.
+- Use common array converters and helper functions in C extensions.
+- Fix projection_from_matrix for perspective planes through origin.
+- Fix shear_from_matrix for identity matrix or two eigenvectors.
+- Fix Python quaternion_from_matrix with 3x3 matrix and isprecise.
+- Return non-negative real part from C quaternion_from_matrix (#1).
+- Avoid points at infinity in _from_matrix functions.
+- Raise ValueError for invalid matrices, vectors, and axes (breaking).
+- Improve docstrings and examples.
+- Add type hints.
 
 2026.8.8
 
